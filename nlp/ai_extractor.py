@@ -5,20 +5,39 @@ Extracción de entidades con spaCy. Fallback si no está disponible.
 import re
 import subprocess
 import sys
+import threading
 from typing import List, Dict
 from loguru import logger
 
 from config.settings import SPACY_MODEL_NAME
 
 
+# Solo se usa el reconocedor de entidades (doc.ents); el resto del modelo es tiempo perdido
+COMPONENTES_SIN_USO = ["morphologizer", "parser", "attribute_ruler", "lemmatizer"]
+
+
 class AIExtractor:
     def __init__(self):
-        self.nlp = self._cargar_modelo()
+        self._nlp = None
+        self._cargado = False
+        self._candado = threading.Lock()
+
+    @property
+    def nlp(self):
+        """Carga spaCy la primera vez que se necesita (o antes, con precargar)."""
+        with self._candado:
+            if not self._cargado:
+                self._nlp = self._cargar_modelo()
+                self._cargado = True
+        return self._nlp
+
+    def precargar(self):
+        self.nlp
 
     def _cargar_modelo(self):
         try:
             import spacy
-            nlp = spacy.load(SPACY_MODEL_NAME)
+            nlp = spacy.load(SPACY_MODEL_NAME, exclude=COMPONENTES_SIN_USO)
             logger.info("✅ Modelo spaCy cargado.")
             return nlp
         except OSError:
@@ -26,7 +45,7 @@ class AIExtractor:
             try:
                 subprocess.check_call([sys.executable, "-m", "spacy", "download", SPACY_MODEL_NAME])
                 import spacy
-                return spacy.load(SPACY_MODEL_NAME)
+                return spacy.load(SPACY_MODEL_NAME, exclude=COMPONENTES_SIN_USO)
             except Exception as e:
                 logger.error(f"❌ No se pudo descargar spaCy: {e}. Usando fallback regex.")
                 return None
@@ -36,14 +55,13 @@ class AIExtractor:
             return self._resultado_vacio()
 
         texto = texto_limpio[:12000]
-        doc = self.nlp(texto) if self.nlp else None
 
         requisitos, beneficios = self._minar_secciones(texto)
         requisitos_est = self._clasificar_requisitos(requisitos)
 
         return {
             "titulo_puesto": self._extraer_titulo(texto),
-            "empresa": self._extraer_empresa(doc, texto),
+            "empresa": self._extraer_empresa(texto),
             "modalidad": self._extraer_modalidad(texto),
             "nivel": self._extraer_nivel(texto),
             "horario": self._extraer_horario(texto),
@@ -130,7 +148,7 @@ class AIExtractor:
                 return dep
         return "Lima"
 
-    def _extraer_empresa(self, doc, texto: str) -> str:
+    def _extraer_empresa(self, texto: str) -> str:
         lineas = [l.strip() for l in texto.split('\n') if l.strip()]
 
         # 🧠 SENTIDO COMÚN: Lista negra expansiva de basura de interfaz e IA
@@ -184,8 +202,8 @@ class AIExtractor:
                         return candidato
 
         # 1. Intento con spaCy (Modelo de IA)
-        if doc:
-            for ent in doc.ents:
+        if self.nlp:
+            for ent in self.nlp(texto).ents:
                 if ent.label_ == "ORG":
                     nombre = ent.text.strip()
                     if 3 < len(nombre) <= 40 and not any(x in nombre.lower() for x in basura_empresas):

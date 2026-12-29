@@ -17,6 +17,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from nlp.text_cleaner import TextCleaner
 from nlp.ai_extractor import AIExtractor
 from storage.sheets_handler import SheetsHandler, SheetsHandlerSimulado
+from scrapers.base_scraper import BaseScraper
 from scrapers.computrabajo_scraper import ComputrabajoScraper
 from scrapers.linkedin_scraper import LinkedInScraper
 from scrapers.bumeran_scraper import BumeranScraper
@@ -140,6 +141,105 @@ def exportar_excel_corrida(ofertas: List[Dict]) -> Optional[str]:
     return path_latest
 
 
+async def procesar_portal(scraper, busquedas, limite, usar_nlp, cleaner, extractor, storage, candado) -> Dict:
+    """Recorre todas las búsquedas de un portal y guarda sus ofertas en un solo envío."""
+    portal = scraper.plataforma
+    inicio = time.time()
+    payloads: List[Dict] = []
+    urls_vistas = set()
+    propio = isinstance(scraper, BaseScraper)  # Indeed conserva su flujo original
+
+    try:
+        await scraper.iniciar_navegador(headless=propio)
+        for busqueda in busquedas:
+            puesto, lugar = busqueda["puesto"], busqueda["lugar"]
+            try:
+                if propio:
+                    ofertas = await scraper.recolectar_ofertas(
+                        limite_ofertas=limite, puesto=puesto, lugar=lugar,
+                        filtro_relevancia_cb=es_titulo_relevante,
+                        urls_existentes=urls_vistas, validador=validar_contenido_semantico,
+                    )
+                else:
+                    ofertas = await scraper.recolectar_ofertas(
+                        limite_ofertas=limite * 2, puesto=puesto, lugar=lugar,
+                        filtro_relevancia_cb=es_titulo_relevante, urls_existentes=urls_vistas,
+                    )
+                    ofertas = [o for o in ofertas if validar_contenido_semantico(o, puesto)][:limite]
+            except Exception as e:
+                logger.error(f"❌ Fallo en {portal} para '{puesto}': {e}")
+                continue
+
+            nivel = "INFO" if ofertas else "WARNING"
+            logger.log(nivel, f"{'✅' if ofertas else '⚠️'} {portal}: {len(ofertas)} ofertas para '{puesto}' en '{lugar}'")
+            for oferta in ofertas if usar_nlp else []:
+                oferta["puesto_buscado"] = puesto
+                payload = procesar_oferta_con_nlp(oferta, portal, lugar, cleaner, extractor)
+                if payload:
+                    payloads.append(payload)
+    except Exception as e:
+        logger.error(f"💥 {portal} se detuvo: {e}")  # los demás portales siguen
+    finally:
+        await scraper.cerrar_navegador()
+
+    async with candado:
+        stats = await asyncio.to_thread(storage.guardar_ofertas, payloads)
+    logger.info(f"🏁 {portal}: {len(payloads)} ofertas ({stats['guardadas']} nuevas) en {time.time() - inicio:.0f}s")
+    return {"payloads": payloads, "guardadas": stats["guardadas"], "errores": stats["errores"]}
+
+
+async def _ejecutar_pipeline(limites_por_portal, usar, usar_nlp) -> Dict:
+    logger.info("🏁 INICIANDO PIPELINE DE AUTOMATIZACIÓN - LABORAL AI")
+    start_time = time.time()
+    cleaner, extractor = TextCleaner(), AIExtractor()
+    # spaCy tarda unos segundos en cargar: que lo haga mientras se navega
+    precarga = asyncio.create_task(asyncio.to_thread(extractor.precargar)) if usar_nlp else None
+
+    try:
+        storage = await asyncio.to_thread(SheetsHandler)
+    except Exception:
+        storage = SheetsHandlerSimulado()
+
+    busquedas = await asyncio.to_thread(storage.obtener_busquedas_activas)
+    if not busquedas:
+        return {"success": False, "error": "No hay búsquedas activas en Config_Busquedas", "total_ofertas": 0}
+    logger.info(f"🎯 Se ejecutarán {len(busquedas)} búsqueda(s):")
+    for i, b in enumerate(busquedas, 1):
+        logger.info(f"   {i}. {b['puesto']} en {b['lugar']}")
+
+    clases = [ComputrabajoScraper, BumeranScraper, LinkedInScraper, IndeedScraperPlaywright]
+    scrapers = [clase() for clase, activo in zip(clases, usar) if activo]
+    if not scrapers:
+        return {"success": False, "error": "No hay portales activados", "total_ofertas": 0}
+
+    # Todos los portales a la vez; dentro de cada uno, las búsquedas van en orden
+    candado = asyncio.Lock()
+    resultados = await asyncio.gather(*(
+        procesar_portal(s, busquedas, limites_por_portal.get(s.plataforma, 20),
+                        usar_nlp, cleaner, extractor, storage, candado)
+        for s in scrapers
+    ))
+    if precarga:
+        await precarga
+
+    ofertas_corrida = [p for r in resultados for p in r["payloads"]]
+    guardadas = sum(r["guardadas"] for r in resultados)
+    await asyncio.to_thread(storage.actualizar_estados, busquedas)
+    excel_path = exportar_excel_corrida(ofertas_corrida)
+
+    logger.info(
+        f"📊 RESUMEN FINAL: {guardadas} ofertas guardadas en Sheets | "
+        f"{len(ofertas_corrida)} en Excel | ⏱️ Tiempo: {time.time() - start_time:.2f}s"
+    )
+    return {
+        "success": bool(ofertas_corrida),
+        "error": None if ofertas_corrida else "Ningún portal devolvió ofertas",
+        "total_ofertas": guardadas,
+        "total_excel": len(ofertas_corrida),
+        "excel_path": excel_path,
+    }
+
+
 def ejecutar_pipeline(
     limites_por_portal: dict = None,
     usar_bumeran: bool = True,
@@ -148,173 +248,11 @@ def ejecutar_pipeline(
     usar_indeed: bool = True,
     usar_nlp: bool = True,
 ) -> Dict:
-    logger.info("=" * 60 + "\n🏁 INICIANDO PIPELINE DE AUTOMATIZACIÓN - LABORAL AI\n" + "=" * 60)
-    start_time = time.time()
-    cleaner, extractor = TextCleaner(), AIExtractor()
-
-    try:
-        storage = SheetsHandler()
-    except Exception:
-        storage = SheetsHandlerSimulado()
-
-    busquedas_a_ejecutar = storage.obtener_busquedas_activas()
-    if not busquedas_a_ejecutar:
-        return {"success": False, "error": "No hay búsquedas activas en Config_Busquedas", "total_ofertas": 0}
-
-    logger.info(f"🎯 Se ejecutarán {len(busquedas_a_ejecutar)} búsqueda(s):")
-    for i, b in enumerate(busquedas_a_ejecutar, 1):
-        logger.info(f"   {i}. {b['puesto']} en {b['lugar']}")
-
-    if limites_por_portal is None:
-        limites_por_portal = {"Computrabajo": 20, "Bumeran": 20, "LinkedIn": 20, "Indeed": 20}
-
-    total_ofertas_guardadas = 0
-    resultados_por_scraper = {}
-    ofertas_corrida: List[Dict] = []  # acumula payloads de esta ejecución (para Excel)
-
-    portales = []
-    if usar_computrabajo:
-        portales.append({"scraper": ComputrabajoScraper(), "nombre": "Computrabajo"})
-    if usar_bumeran:
-        portales.append({"scraper": BumeranScraper(), "nombre": "Bumeran"})
-    if usar_linkedin:
-        portales.append({"scraper": LinkedInScraper(), "nombre": "LinkedIn"})
-    if usar_indeed:
-        portales.append({"scraper": IndeedScraperPlaywright(), "nombre": "Indeed"})
-
-    if not portales:
-        return {"success": False, "error": "No hay portales activados", "total_ofertas": 0}
-
-    try:
-        urls_globales = storage.obtener_urls_cacheadas()
-    except AttributeError:
-        logger.debug("Memoria compartida iniciando desde cero (BD vacía o método no implementado).")
-        urls_globales = set()
-
-    try:
-        for portal in portales:
-            scraper = portal["scraper"]
-            nombre_portal = portal["nombre"]
-            limite_portal = limites_por_portal.get(nombre_portal, 20)
-
-            logger.info(f"\n{'=' * 60}")
-            logger.info(f"🌐 INICIANDO NAVEGADOR PARA: {nombre_portal}")
-            logger.info(f"{'=' * 60}")
-
-            es_asincrono = asyncio.iscoroutinefunction(scraper.iniciar_navegador)
-            loop = None
-
-            modo_oculto = False if nombre_portal == "Indeed" else True
-
-            if es_asincrono:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                loop.run_until_complete(scraper.iniciar_navegador(headless=modo_oculto))
-            else:
-                scraper.iniciar_navegador(headless=modo_oculto)
-
-            try:
-                for busqueda in busquedas_a_ejecutar:
-                    puesto = busqueda["puesto"]
-                    lugar = busqueda["lugar"]
-
-                    logger.info(f"\n🔍 Buscando: '{puesto}' en '{lugar}' (Límite: {limite_portal})")
-
-                    try:
-                        limite_extraccion = limite_portal * 2
-
-                        if es_asincrono:
-                            ofertas_crudas = loop.run_until_complete(
-                                scraper.recolectar_ofertas(
-                                    limite_ofertas=limite_extraccion,
-                                    puesto=puesto,
-                                    lugar=lugar,
-                                    filtro_relevancia_cb=es_titulo_relevante,
-                                    urls_existentes=urls_globales,
-                                )
-                            )
-                        else:
-                            ofertas_crudas = scraper.recolectar_ofertas(
-                                limite_ofertas=limite_extraccion,
-                                puesto=puesto,
-                                lugar=lugar,
-                                filtro_relevancia_cb=es_titulo_relevante,
-                                urls_existentes=urls_globales,
-                            )
-                    except Exception as e:
-                        logger.error(f"❌ Fallo en {nombre_portal} para '{puesto}': {e}")
-                        continue
-
-                    if not ofertas_crudas:
-                        logger.warning(f"⚠️ 0 ofertas extraídas de {nombre_portal} para '{puesto}'")
-                        continue
-
-                    ofertas_validadas = [ofr for ofr in ofertas_crudas if validar_contenido_semantico(ofr, puesto)]
-                    ofertas_validadas = ofertas_validadas[:limite_portal]
-
-                    logger.info(
-                        f"✅ Ofertas purificadas: {len(ofertas_validadas)} (recortado al límite de {limite_portal})"
-                    )
-
-                    payloads = []
-                    for oferta in ofertas_validadas:
-                        oferta["puesto_buscado"] = puesto
-                        if usar_nlp:
-                            payload = procesar_oferta_con_nlp(
-                                oferta, nombre_portal, lugar, cleaner, extractor
-                            )
-                            if payload:
-                                payloads.append(payload)
-
-                    # Acumular para Excel de esta corrida
-                    ofertas_corrida.extend(payloads)
-
-                    stats = storage.verificar_y_guardar(
-                        ofertas_del_scraper=payloads,
-                        nombre_scraper=nombre_portal,
-                        puesto=puesto,
-                        lugar=lugar,
-                    )
-
-                    key_res = f"{nombre_portal}_{puesto.replace(' ', '_')}_{lugar}"
-                    resultados_por_scraper[key_res] = {
-                        "extraidas": len(ofertas_validadas),
-                        "guardadas": stats.get("guardadas", 0),
-                    }
-                    total_ofertas_guardadas += stats.get("guardadas", 0)
-
-            finally:
-                logger.info(f"🔒 Cerrando navegador de {nombre_portal}...")
-                if es_asincrono:
-                    loop.run_until_complete(scraper.cerrar_navegador())
-                    loop.close()
-                else:
-                    scraper.cerrar_navegador()
-
-    except Exception as e:
-        logger.critical(f"💥 Falla general: {e}")
-        # Intentar exportar lo que se haya recolectado antes del fallo
-        exportar_excel_corrida(ofertas_corrida)
-        return {"success": False, "error": str(e), "total_ofertas": total_ofertas_guardadas}
-
-    # Excel de la corrida (artifact para Streamlit)
-    excel_path = exportar_excel_corrida(ofertas_corrida)
-
-    logger.info(f"\n{'=' * 60}")
-    logger.info(
-        f"📊 RESUMEN FINAL: {total_ofertas_guardadas} ofertas guardadas en Sheets | "
-        f"{len(ofertas_corrida)} en Excel | ⏱️ Tiempo: {time.time() - start_time:.2f}s"
-    )
-    if excel_path:
-        logger.info(f"📁 Artifact listo: {excel_path}")
-    logger.info(f"{'=' * 60}")
-
-    return {
-        "success": True,
-        "total_ofertas": total_ofertas_guardadas,
-        "total_excel": len(ofertas_corrida),
-        "excel_path": excel_path,
-    }
+    return asyncio.run(_ejecutar_pipeline(
+        limites_por_portal or {},
+        (usar_computrabajo, usar_bumeran, usar_linkedin, usar_indeed),
+        usar_nlp,
+    ))
 
 
 if __name__ == "__main__":
@@ -348,3 +286,4 @@ if __name__ == "__main__":
         )
     else:
         print(f"\n❌ Error: {resultados.get('error')}")
+        sys.exit(1)  # que GitHub Actions lo marque en rojo

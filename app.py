@@ -105,6 +105,20 @@ def get_latest_workflow_run(headers):
         return None
 
 
+def workflow_desactivado(headers):
+    """GitHub apaga los workflows programados tras 60 días sin commits en el repositorio."""
+    try:
+        r = requests.get(
+            f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/actions/workflows/{WORKFLOW_FILE}",
+            headers=headers,
+            timeout=15,
+        )
+        r.raise_for_status()
+        return r.json().get("state", "active").startswith("disabled")
+    except Exception:
+        return False
+
+
 def get_workflow_status_display(run):
     if not run:
         return "❓ Desconocido", "unknown"
@@ -295,6 +309,7 @@ if headers:
             # Terminó: soltar flag de “pendiente”
             if st.session_state.pipeline_pending:
                 st.session_state.pipeline_pending = False
+                st.cache_data.clear()  # mostrar ya los resultados nuevos
 
 if workflow_status_text:
     if workflow_is_running:
@@ -322,6 +337,12 @@ if pipeline_activo:
     show_corner_video(CORNER_VIDEO_URL, workflow_status_text or "⏳ Pipeline en progreso")
 else:
     hide_corner_video()
+    esta_desactivado = bool(headers) and workflow_desactivado(headers)
+    if esta_desactivado:
+        st.sidebar.warning(
+            "⏸️ GitHub desactivó el scraping diario por falta de actividad en el repositorio. "
+            "Al ejecutarlo desde aquí se vuelve a activar."
+        )
     if st.sidebar.button(
         "🚀 Ejecutar Scraping en Segundo Plano",
         type="primary",
@@ -341,6 +362,10 @@ else:
                 "X-GitHub-Api-Version": "2022-11-28",
             }
             try:
+                if esta_desactivado:
+                    requests.put(
+                        url.replace("/dispatches", "/enable"), headers=gh_headers, timeout=30
+                    ).raise_for_status()
                 response = requests.post(
                     url, headers=gh_headers, json={"ref": "main"}, timeout=30
                 )
@@ -373,47 +398,28 @@ def cargar_ofertas_desde_artifact():
         return pd.DataFrame(), None, "Falta GITHUB_TOKEN en secrets."
 
     try:
-        runs_url = (
-            f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/actions/runs"
-            f"?status=success&per_page=15"
+        # Se busca el Excel vigente más reciente, sin importar de qué ejecución sea:
+        # si la última falló o su artifact venció, se muestran los datos anteriores.
+        r = requests.get(
+            f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/actions/artifacts",
+            params={"name": ARTIFACT_NAME, "per_page": 100},
+            headers=headers,
+            timeout=30,
         )
-        r = requests.get(runs_url, headers=headers, timeout=30)
         r.raise_for_status()
-        runs = r.json().get("workflow_runs", [])
-        if not runs:
-            return pd.DataFrame(), None, "No hay workflow runs exitosos todavía."
-
-        run_id = None
-        for run in runs:
-            path = (run.get("path") or "").lower()
-            name = (run.get("name") or "").lower()
-            if "scraper" in path or "scraper" in name or "scraping" in name:
-                run_id = run["id"]
-                break
-        if run_id is None:
-            run_id = runs[0]["id"]
-
-        art_url = (
-            f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}"
-            f"/actions/runs/{run_id}/artifacts"
-        )
-        r = requests.get(art_url, headers=headers, timeout=30)
-        r.raise_for_status()
-        artifacts = r.json().get("artifacts", [])
-        art = next(
-            (
-                a
-                for a in artifacts
-                if a.get("name") == ARTIFACT_NAME and not a.get("expired")
-            ),
-            None,
-        )
-        if not art:
+        vigentes = [
+            a
+            for a in r.json().get("artifacts", [])
+            if not a.get("expired")
+            and (a.get("workflow_run") or {}).get("head_branch") == "main"
+        ]
+        if not vigentes:
             return (
                 pd.DataFrame(),
                 None,
-                f"No se encontró artifact '{ARTIFACT_NAME}' en la run {run_id}.",
+                f"No hay ningún Excel vigente ('{ARTIFACT_NAME}'). GitHub los borra al vencer.",
             )
+        art = max(vigentes, key=lambda a: a["created_at"])
 
         dl = requests.get(art["archive_download_url"], headers=headers, timeout=120)
         dl.raise_for_status()
