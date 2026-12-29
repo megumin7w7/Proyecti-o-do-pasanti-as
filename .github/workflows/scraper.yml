@@ -67,34 +67,10 @@ jobs:
             echo "✅ No falta ninguna librería"
           fi
 
-      - name: 🚀 Ejecutar el Pipeline de Scraping
+      - name: diagnostico
         env:
-          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
-          MODO_PRUEBA: ${{ inputs.modo_prueba }}
-        # Si reactivas Indeed (usa ventana visible), cambia a: xvfb-run -a python main.py
-        run: python main.py
-
-      - name: 📸 Subir logs y debug
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: scraper-debug-artifacts
-          path: |
-            *.png
-            *.html
-          retention-days: 3
-          if-no-files-found: ignore
-
-      # ==========================================
-      # 🆕 NUEVO PASO: SUBIR EXCEL DE OFERTAS
-      # ==========================================
-      - name: 📁 Subir Excel de ofertas (artifact para Streamlit)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ofertas-excel
-          path: |
-            ofertas_latest.xlsx
-            ofertas_*.xlsx
-          retention-days: 90
-          if-no-files-found: warn
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 52424287648 -n ofertas-excel -D viejo -R $GITHUB_REPOSITORY
+          gh run download 52433017081 -n ofertas-excel -D nuevo -R $GITHUB_REPOSITORY
+          python diag.py
