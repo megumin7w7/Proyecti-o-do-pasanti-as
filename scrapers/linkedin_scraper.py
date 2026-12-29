@@ -15,7 +15,9 @@ MAX_SCROLLS = 3
 
 class LinkedInScraper(BaseScraper):
     plataforma = "LinkedIn"
-    PESTANAS = 2  # es el portal que antes limita, mejor ir con calma
+    # LinkedIn responde 429 si recibe ráfagas: ir a ritmo parejo termina siendo más rápido
+    PESTANAS = 2
+    INTERVALO = 1.5
 
     async def _descubrir(self, limite, puesto, lugar, filtro, vistas):
         q_puesto = normalizar_termino_busqueda(puesto)["slug_mas"]

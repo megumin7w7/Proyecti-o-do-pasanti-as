@@ -29,6 +29,7 @@ class PortalSaturado(Exception):
 class BaseScraper:
     plataforma = ""
     PESTANAS = 4          # ofertas que se leen a la vez
+    INTERVALO = 0.0       # segundos mínimos entre una petición y la siguiente
     ESPERA_SATURADO = 8   # segundos que se detiene todo el portal si pide bajar el ritmo
 
     def __init__(self):
@@ -38,6 +39,7 @@ class BaseScraper:
         self.page: Optional[Page] = None
         self._pestanas: Optional[asyncio.Queue] = None
         self._pausa_hasta = 0.0
+        self._turno = 0.0
         self.conocidas: Dict[str, dict] = {}  # link -> fila ya guardada en Sheets
         self.logger = logger
 
@@ -90,8 +92,9 @@ class BaseScraper:
 
     # ------------------------------------------------------------------ navegación
     async def navegar_a(self, pagina: Page, url: str, timeout: int = 20000):
-        while (espera := self._pausa_hasta - time.monotonic()) > 0:
+        while (espera := max(self._pausa_hasta, self._turno) - time.monotonic()) > 0:
             await asyncio.sleep(espera)
+        self._turno = time.monotonic() + self.INTERVALO
         respuesta = await pagina.goto(url, wait_until="domcontentloaded", timeout=timeout)
         if respuesta and respuesta.status in (429, 999):
             if time.monotonic() >= self._pausa_hasta:
