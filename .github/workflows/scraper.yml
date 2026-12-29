@@ -2,12 +2,23 @@ name: Pipeline de Scraping Laboral AI
 
 on:
   workflow_dispatch:
+    inputs:
+      modo_prueba:
+        description: 'Prueba: genera el Excel pero no escribe en Google Sheets'
+        type: boolean
+        default: false
   schedule:
-    - cron: '0 18 * * *'
+    - cron: '17 18 * * *'   # 13:17 en Lima (a la hora en punto GitHub se satura y retrasa las ejecuciones)
+
+# Evita que dos ejecuciones escriban en Sheets a la vez
+concurrency:
+  group: scraping
+  cancel-in-progress: false
 
 jobs:
   scrape-jobs:
     runs-on: ubuntu-22.04
+    timeout-minutes: 20
 
     steps:
       - name: 📥 Descargar el código del repositorio
@@ -45,21 +56,23 @@ jobs:
         if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: playwright install chromium
 
-      - name: ⚙️ Instalar dependencias del sistema operativo (Requerido siempre)
-        run: playwright install-deps chromium
-
-      # ==========================================
-      # 🚀 NUEVO PASO: INSTALAR MONITOR VIRTUAL
-      # ==========================================
-      - name: 🖥️ Instalar Xvfb para evadir Anti-Bots
-        run: sudo apt-get update && sudo apt-get install -y xvfb
+      # La máquina de GitHub ya trae las librerías de Chromium. apt solo agregaba fuentes de letra
+      # y podía tardar casi 10 minutos, así que se usa únicamente si de verdad falta algo.
+      - name: ⚙️ Comprobar librerías del navegador
+        run: |
+          CHROME=$(find ~/.cache/ms-playwright -type f -name chrome | head -1)
+          if [ -z "$CHROME" ] || ldd "$CHROME" | grep "not found"; then
+            playwright install-deps chromium
+          else
+            echo "✅ No falta ninguna librería"
+          fi
 
       - name: 🚀 Ejecutar el Pipeline de Scraping
         env:
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
-        # 🚀 MODIFICACIÓN: Agregamos xvfb-run antes de python main.py
-        run: xvfb-run python main.py
-        continue-on-error: true
+          MODO_PRUEBA: ${{ inputs.modo_prueba }}
+        # Si reactivas Indeed (usa ventana visible), cambia a: xvfb-run -a python main.py
+        run: python main.py
 
       - name: 📸 Subir logs y debug
         if: always()
@@ -83,5 +96,5 @@ jobs:
           path: |
             ofertas_latest.xlsx
             ofertas_*.xlsx
-          retention-days: 14
+          retention-days: 90
           if-no-files-found: warn

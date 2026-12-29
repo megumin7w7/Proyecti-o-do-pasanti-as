@@ -9,7 +9,19 @@ import gspread
 from google.oauth2.service_account import Credentials
 from datetime import datetime
 from loguru import logger
-from config.settings import GOOGLE_SHEET_NAME, CREDENTIALS_FILE
+from config.settings import GOOGLE_SHEET_NAME, CREDENTIALS_FILE, DEST_COLUMNS
+
+# MODO_PRUEBA=true: lee la configuración pero no escribe nada en la hoja
+SOLO_LECTURA = os.environ.get("MODO_PRUEBA", "").strip().lower() == "true"
+
+
+FILAS_REUTILIZABLES = 2500  # cuántas ofertas recientes se traen para no volver a leerlas
+
+
+def normalizar_link(link: str) -> str:
+    """Quita el '#lc=...' de Computrabajo, que cambia según la posición en el listado."""
+    return str(link or "").split("#")[0].strip()
+
 
 class SheetsHandlerSimulado:
     def __init__(self):
@@ -19,12 +31,11 @@ class SheetsHandlerSimulado:
         logger.info("📋 [Simulación] Usando búsqueda por defecto.")
         return [{"puesto": "practicante de datos", "lugar": "lima"}]
 
-    def verificar_y_guardar(self, ofertas_del_scraper: list, nombre_scraper: str, puesto: str, lugar: str) -> dict:
-        total = len(ofertas_del_scraper) if ofertas_del_scraper else 0
-        logger.info(f"📊 [Simulación] {total} ofertas procesadas localmente (No enviadas a Sheets).")
+    def guardar_ofertas(self, ofertas: list) -> dict:
+        logger.info(f"📊 [Simulación] {len(ofertas)} ofertas procesadas localmente (No enviadas a Sheets).")
         return {'guardadas': 0, 'duplicadas': 0, 'errores': 0}
 
-    def actualizar_estado(self, puesto: str, lugar: str):
+    def actualizar_estados(self, busquedas: list):
         pass
 
 class SheetsHandler:
@@ -32,6 +43,8 @@ class SheetsHandler:
         self.client = None
         self.sheet = None
         self.ids_cacheados = set()
+        self.links_cacheados = set()
+        self.ofertas_previas = {}
         self._conectar_google_api()
         self._cargar_cache_ids()
 
@@ -103,11 +116,26 @@ class SheetsHandler:
         if not self.sheet: return
         try:
             hoja = self.sheet.worksheet("Ofertas_Extraidas")
-            ids = hoja.col_values(1)
-            self.ids_cacheados = set(ids[1:])
+            ids, links = hoja.batch_get(["A2:A", "D2:D"], major_dimension="COLUMNS")
+            self.ids_cacheados = set(ids[0]) if ids else set()
+            self.links_cacheados = {normalizar_link(l) for l in links[0] if l} if links else set()
+            self._cargar_ofertas_previas(hoja, len(ids[0]) + 1 if ids else 1)
             logger.info(f"⚡ Caché de base de datos cargada: {len(self.ids_cacheados)} ofertas.")
         except Exception as e:
             logger.warning(f"No se pudo cargar la caché de IDs (quizás esté vacía): {e}")
+
+    def _cargar_ofertas_previas(self, hoja, ultima_fila: int):
+        """link -> fila guardada, solo si está completa (las demás se vuelven a leer)."""
+        if ultima_fila < 2:
+            return
+        primera = max(2, ultima_fila - FILAS_REUTILIZABLES + 1)
+        ancho = len(DEST_COLUMNS)
+        for fila in hoja.get(f"A{primera}:N{ultima_fila}"):
+            oferta = dict(zip(DEST_COLUMNS, list(fila) + [""] * (ancho - len(fila))))
+            link = normalizar_link(oferta["link_oferta"])
+            completa = len(oferta["descripcion_breve"]) >= 300 and oferta["requisitos"] not in ("", "No especificados")
+            if link and completa:
+                self.ofertas_previas[link] = {**oferta, "link_oferta": link}
 
     def obtener_busquedas_activas(self) -> list:
         if not self.sheet: return [{"puesto": "practicante de datos", "lugar": "lima"}]
@@ -132,50 +160,51 @@ class SheetsHandler:
             logger.error(f"❌ Error leyendo configuración: {e}")
             return [{"puesto": "practicante de datos", "lugar": "lima"}]
 
-    def verificar_y_guardar(self, ofertas_del_scraper: list, nombre_scraper: str, puesto: str, lugar: str) -> dict:
-        if not ofertas_del_scraper: return {'guardadas': 0, 'duplicadas': 0, 'errores': 0}
-        if not self.sheet: return {'guardadas': 0, 'duplicadas': 0, 'errores': len(ofertas_del_scraper)}
-        
-        filas_a_insertar, contador_nuevas, contador_duplicadas = [], 0, 0
-        
+    def guardar_ofertas(self, ofertas: list) -> dict:
+        """Inserta en un solo envío las ofertas que aún no están en la hoja."""
+        if not ofertas:
+            return {'guardadas': 0, 'duplicadas': 0, 'errores': 0}
+        if not self.sheet:
+            return {'guardadas': 0, 'duplicadas': 0, 'errores': len(ofertas)}
+
+        nuevas = []
+        for oferta in ofertas:
+            link = normalizar_link(oferta.get("link_oferta", ""))
+            if oferta["id_oferta"] in self.ids_cacheados or link in self.links_cacheados:
+                continue
+            self.ids_cacheados.add(oferta["id_oferta"])
+            self.links_cacheados.add(link)
+            nuevas.append([oferta.get(columna) for columna in DEST_COLUMNS])
+        duplicadas = len(ofertas) - len(nuevas)
+
+        if SOLO_LECTURA:
+            logger.info(f"🧪 Modo prueba: {len(nuevas)} ofertas nuevas NO escritas en Sheets.")
+            return {'guardadas': 0, 'duplicadas': duplicadas, 'errores': 0}
         try:
-            hoja_real = self.sheet.worksheet("Ofertas_Extraidas")
-            
-            for payload in ofertas_del_scraper:
-                if payload["id_oferta"] in self.ids_cacheados:
-                    contador_duplicadas += 1
-                    continue
-                
-                fila = [
-                    payload.get("id_oferta"), payload.get("fecha_scraping"), payload.get("plataforma_origen"),
-                    payload.get("link_oferta"), payload.get("titulo_puesto"), payload.get("empresa"),
-                    payload.get("modalidad"), payload.get("disponible_hasta"), payload.get("horario"),
-                    payload.get("departamento"), payload.get("area_categoria"), payload.get("descripcion_breve"),
-                    payload.get("requisitos"), payload.get("beneficios")
-                ]
-                filas_a_insertar.append(fila)
-                self.ids_cacheados.add(payload["id_oferta"])
-                contador_nuevas += 1
-            
-            if filas_a_insertar:
-                hoja_real.append_rows(filas_a_insertar, value_input_option="RAW")
-                logger.info(f"💾 Lote procesado: {contador_nuevas} filas nuevas insertadas.")
-            
-            self.actualizar_estado(puesto, lugar)
-            return {'guardadas': contador_nuevas, 'duplicadas': contador_duplicadas, 'errores': 0}
-            
+            if nuevas:
+                self.sheet.worksheet("Ofertas_Extraidas").append_rows(nuevas, value_input_option="RAW")
+                logger.info(f"💾 {len(nuevas)} filas nuevas insertadas en Sheets.")
+            return {'guardadas': len(nuevas), 'duplicadas': duplicadas, 'errores': 0}
         except Exception as e:
             logger.error(f"❌ Error crítico guardando en Sheets: {e}")
-            return {'guardadas': 0, 'duplicadas': 0, 'errores': len(ofertas_del_scraper)}
+            return {'guardadas': 0, 'duplicadas': duplicadas, 'errores': len(nuevas)}
 
-    def actualizar_estado(self, puesto: str, lugar: str):
-        if not self.sheet: return
+    def actualizar_estados(self, busquedas: list):
+        """Marca Ultima_Ejecucion de todas las búsquedas en un solo envío."""
+        if not self.sheet or SOLO_LECTURA:
+            return
         try:
-            worksheet = self.sheet.worksheet("Config_Busquedas")
-            registros = worksheet.get_all_values()
-            for i, row in enumerate(registros):
-                if i > 0 and len(row) >= 2 and row[0].lower() == puesto.lower() and row[1].lower() == lugar.lower():
-                    worksheet.update_cell(i+1, 4, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-                    break
+            hoja = self.sheet.worksheet("Config_Busquedas")
+            ejecutadas = {(b["puesto"].lower(), b["lugar"].lower()) for b in busquedas}
+            ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            cambios = []
+            for i, fila in enumerate(hoja.get_all_values(), 1):
+                if i == 1 or len(fila) < 2:
+                    continue
+                lugar = fila[1].strip().lower().replace(" ", "-") or "lima"
+                if (fila[0].strip().lower(), lugar) in ejecutadas:
+                    cambios.append({"range": f"D{i}", "values": [[ahora]]})
+            if cambios:
+                hoja.batch_update(cambios)
         except Exception as e:
-            pass
+            logger.warning(f"No se pudo actualizar Ultima_Ejecucion: {e}")
