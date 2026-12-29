@@ -15,7 +15,7 @@ MAX_SCROLLS = 3
 
 class LinkedInScraper(BaseScraper):
     plataforma = "LinkedIn"
-    PESTANAS = 3  # es el portal que antes limita, mejor ir con calma
+    PESTANAS = 2  # es el portal que antes limita, mejor ir con calma
 
     async def _descubrir(self, limite, puesto, lugar, filtro, vistas):
         q_puesto = normalizar_termino_busqueda(puesto)["slug_mas"]

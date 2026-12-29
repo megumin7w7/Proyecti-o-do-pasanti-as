@@ -5,19 +5,21 @@ Base asíncrona: un navegador por portal y varias pestañas trabajando a la vez.
 Cada portal solo define cómo descubrir enlaces (_descubrir) y cómo leer una oferta (_leer_detalle).
 """
 import asyncio
-import re
-from typing import Callable, List, Optional
+import time
+from typing import Callable, Dict, List, Optional
 
 from loguru import logger
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page
 from playwright_stealth import stealth_async
 
-# Nada de esto aporta texto a la oferta
-TIPOS_BLOQUEADOS = {"image", "media", "font"}
-URLS_BLOQUEADAS = re.compile(
-    r"analytics|doubleclick|googletagmanager|googlesyndication|adservice|facebook\.net|hotjar|criteo|clarity\.ms",
-    re.IGNORECASE,
-)
+# Publicidad y métricas: no aportan texto a la oferta.
+# Se bloquean con opciones de Chromium y no con page.route(), porque route() desactiva la caché
+# del navegador y obliga a descargar de nuevo todo el código del portal en cada oferta.
+DOMINIOS_BLOQUEADOS = [
+    "*.google-analytics.com", "*.googletagmanager.com", "*.doubleclick.net", "*.googlesyndication.com",
+    "*.googleadservices.com", "connect.facebook.net", "*.hotjar.com", "*.criteo.com", "*.criteo.net",
+    "*.clarity.ms", "accounts.google.com", "*.newrelic.com", "*.nr-data.net",
+]
 
 
 class PortalSaturado(Exception):
@@ -27,7 +29,7 @@ class PortalSaturado(Exception):
 class BaseScraper:
     plataforma = ""
     PESTANAS = 4          # ofertas que se leen a la vez
-    ESPERA_SATURADO = 5   # segundos de pausa si el portal pide bajar el ritmo
+    ESPERA_SATURADO = 8   # segundos que se detiene todo el portal si pide bajar el ritmo
 
     def __init__(self):
         self.playwright = None
@@ -35,6 +37,8 @@ class BaseScraper:
         self.context: Optional[BrowserContext] = None
         self.page: Optional[Page] = None
         self._pestanas: Optional[asyncio.Queue] = None
+        self._pausa_hasta = 0.0
+        self.conocidas: Dict[str, dict] = {}  # link -> fila ya guardada en Sheets
         self.logger = logger
 
     # ------------------------------------------------------------------ navegador
@@ -48,6 +52,8 @@ class BaseScraper:
                 "--disable-gpu",
                 "--disable-blink-features=AutomationControlled",
                 "--disable-web-security",
+                "--blink-settings=imagesEnabled=false",
+                "--host-rules=" + ",".join(f"MAP {d} 127.0.0.1:9" for d in DOMINIOS_BLOQUEADOS),
             ],
         )
         self.context = await self.browser.new_context(
@@ -56,8 +62,6 @@ class BaseScraper:
             locale="es-PE",
             timezone_id="America/Lima",
         )
-        await self.context.route("**/*", self._filtrar_recursos)
-
         self.page = await self._nueva_pestana()
         self._pestanas = asyncio.Queue()
         for pestana in await asyncio.gather(*(self._nueva_pestana() for _ in range(self.PESTANAS))):
@@ -73,17 +77,6 @@ class BaseScraper:
         """)
         return pagina
 
-    @staticmethod
-    async def _filtrar_recursos(route):
-        try:
-            peticion = route.request
-            if peticion.resource_type in TIPOS_BLOQUEADOS or URLS_BLOQUEADAS.search(peticion.url):
-                await route.abort()
-            else:
-                await route.continue_()
-        except Exception:
-            pass  # la página ya cambió o se cerró
-
     async def cerrar_navegador(self):
         try:
             if self.context:
@@ -97,8 +90,13 @@ class BaseScraper:
 
     # ------------------------------------------------------------------ navegación
     async def navegar_a(self, pagina: Page, url: str, timeout: int = 20000):
+        while (espera := self._pausa_hasta - time.monotonic()) > 0:
+            await asyncio.sleep(espera)
         respuesta = await pagina.goto(url, wait_until="domcontentloaded", timeout=timeout)
         if respuesta and respuesta.status in (429, 999):
+            if time.monotonic() >= self._pausa_hasta:
+                self.logger.warning(f"⏸️ {self.plataforma} pide bajar el ritmo: pausa de {self.ESPERA_SATURADO}s")
+            self._pausa_hasta = time.monotonic() + self.ESPERA_SATURADO
             raise PortalSaturado(f"HTTP {respuesta.status}")
 
     async def debug_snapshot(self, nombre: str):
@@ -122,9 +120,18 @@ class BaseScraper:
 
     # ------------------------------------------------------------------ flujo común
     async def _extraer(self, candidato: dict) -> Optional[dict]:
+        previa = self.conocidas.get(candidato["link"])
+        if previa:  # ya se leyó otro día: no hace falta volver a abrirla
+            return {
+                "link_oferta": candidato["link"],
+                "plataforma_origen": self.plataforma,
+                "texto_crudo": previa["descripcion_breve"],
+                "titulo_puesto": candidato["titulo"],
+                "fila_previa": previa,
+            }
         pagina = await self._pestanas.get()
         try:
-            for intento in (1, 2):
+            for _ in range(3):
                 try:
                     texto = (await self._leer_detalle(pagina, candidato) or "")[:4000]
                     if len(texto) > 50:
@@ -135,12 +142,10 @@ class BaseScraper:
                             "titulo_puesto": candidato["titulo"],
                         }
                     return None
-                except PortalSaturado as e:
-                    self.logger.warning(f"⏸️ {self.plataforma} pide bajar el ritmo ({e})")
-                    if intento == 1:
-                        await asyncio.sleep(self.ESPERA_SATURADO)
+                except PortalSaturado:
+                    continue  # navegar_a ya dejó la pausa puesta
                 except Exception as e:
-                    self.logger.debug(f"{self.plataforma}: intento {intento} falló en {candidato['titulo'][:30]}: {e}")
+                    self.logger.debug(f"{self.plataforma}: reintentando {candidato['titulo'][:30]}: {e}")
             self.logger.warning(f"⚠️ {self.plataforma}: no se pudo leer '{candidato['titulo'][:40]}'")
             return None
         finally:
@@ -155,12 +160,17 @@ class BaseScraper:
         Descubre el doble de enlaces como reserva, pero solo abre los de reserva si hacen falta.
         """
         vistas = urls_existentes if urls_existentes is not None else set()
-        try:
-            candidatos = await self._descubrir(limite_ofertas * 2, puesto, lugar, filtro_relevancia_cb, vistas)
-        except Exception as e:
-            self.logger.error(f"❌ {self.plataforma}: falló el listado de '{puesto}': {e}")
-            await self.debug_snapshot(f"error_{self.plataforma.lower()}")
-            return []
+        candidatos = []
+        for intentos_restantes in (2, 1, 0):
+            try:
+                candidatos = await self._descubrir(limite_ofertas * 2, puesto, lugar, filtro_relevancia_cb, vistas)
+                break
+            except Exception as e:
+                if intentos_restantes:
+                    continue
+                self.logger.error(f"❌ {self.plataforma}: falló el listado de '{puesto}': {e}")
+                await self.debug_snapshot(f"error_{self.plataforma.lower()}")
+                return []
 
         ofertas, siguiente = [], 0
         while len(ofertas) < limite_ofertas and siguiente < len(candidatos):

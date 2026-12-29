@@ -15,6 +15,9 @@ from config.settings import GOOGLE_SHEET_NAME, CREDENTIALS_FILE, DEST_COLUMNS
 SOLO_LECTURA = os.environ.get("MODO_PRUEBA", "").strip().lower() == "true"
 
 
+FILAS_REUTILIZABLES = 2500  # cuántas ofertas recientes se traen para no volver a leerlas
+
+
 def normalizar_link(link: str) -> str:
     """Quita el '#lc=...' de Computrabajo, que cambia según la posición en el listado."""
     return str(link or "").split("#")[0].strip()
@@ -41,6 +44,7 @@ class SheetsHandler:
         self.sheet = None
         self.ids_cacheados = set()
         self.links_cacheados = set()
+        self.ofertas_previas = {}
         self._conectar_google_api()
         self._cargar_cache_ids()
 
@@ -115,9 +119,23 @@ class SheetsHandler:
             ids, links = hoja.batch_get(["A2:A", "D2:D"], major_dimension="COLUMNS")
             self.ids_cacheados = set(ids[0]) if ids else set()
             self.links_cacheados = {normalizar_link(l) for l in links[0] if l} if links else set()
+            self._cargar_ofertas_previas(hoja, len(ids[0]) + 1 if ids else 1)
             logger.info(f"⚡ Caché de base de datos cargada: {len(self.ids_cacheados)} ofertas.")
         except Exception as e:
             logger.warning(f"No se pudo cargar la caché de IDs (quizás esté vacía): {e}")
+
+    def _cargar_ofertas_previas(self, hoja, ultima_fila: int):
+        """link -> fila guardada, solo si está completa (las demás se vuelven a leer)."""
+        if ultima_fila < 2:
+            return
+        primera = max(2, ultima_fila - FILAS_REUTILIZABLES + 1)
+        ancho = len(DEST_COLUMNS)
+        for fila in hoja.get(f"A{primera}:N{ultima_fila}"):
+            oferta = dict(zip(DEST_COLUMNS, list(fila) + [""] * (ancho - len(fila))))
+            link = normalizar_link(oferta["link_oferta"])
+            completa = len(oferta["descripcion_breve"]) >= 300 and oferta["requisitos"] not in ("", "No especificados")
+            if link and completa:
+                self.ofertas_previas[link] = {**oferta, "link_oferta": link}
 
     def obtener_busquedas_activas(self) -> list:
         if not self.sheet: return [{"puesto": "practicante de datos", "lugar": "lima"}]

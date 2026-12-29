@@ -62,6 +62,21 @@ def validar_contenido_semantico(oferta: dict, puesto: str) -> bool:
     return any(p in titulo for p in palabras_clave) or any(p in texto for p in palabras_clave)
 
 
+def categoria_de(puesto: str) -> str:
+    return "Marketing" if "marketing" in puesto.lower() else "Data & Analytics"
+
+
+def reutilizar_oferta(oferta: dict, puesto: str, lugar: str) -> Dict:
+    """Arma la fila de una oferta que ya estaba en Sheets, con los datos propios de esta búsqueda."""
+    return {
+        **oferta["fila_previa"],
+        "fecha_scraping": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "titulo_puesto": oferta["titulo_puesto"],
+        "departamento": lugar.capitalize(),
+        "area_categoria": categoria_de(puesto),
+    }
+
+
 def procesar_oferta_con_nlp(
     oferta: dict, nombre_plataforma: str, lugar: str, cleaner: TextCleaner, extractor: AIExtractor
 ) -> Optional[Dict]:
@@ -76,8 +91,7 @@ def procesar_oferta_con_nlp(
         id_unico = hashlib.md5(
             f"{nombre_plataforma}_{oferta.get('link_oferta', '')}".encode()
         ).hexdigest()[:12]
-        puesto_normalizado = oferta.get("puesto_buscado", "").lower()
-        categoria_hoja = "Marketing" if "marketing" in puesto_normalizado else "Data & Analytics"
+        categoria_hoja = categoria_de(oferta.get("puesto_buscado", ""))
 
         reqs_raw = datos_extraidos.get("requisitos", [])
         reqs_text = [r.get("texto", "") for r in reqs_raw if r.get("texto")]
@@ -147,7 +161,10 @@ async def procesar_portal(scraper, busquedas, limite, usar_nlp, cleaner, extract
     inicio = time.time()
     payloads: List[Dict] = []
     urls_vistas = set()
+    reutilizadas = 0
     propio = isinstance(scraper, BaseScraper)  # Indeed conserva su flujo original
+    if propio:
+        scraper.conocidas = getattr(storage, "ofertas_previas", {})
 
     try:
         await scraper.iniciar_navegador(headless=propio)
@@ -174,7 +191,11 @@ async def procesar_portal(scraper, busquedas, limite, usar_nlp, cleaner, extract
             logger.log(nivel, f"{'✅' if ofertas else '⚠️'} {portal}: {len(ofertas)} ofertas para '{puesto}' en '{lugar}'")
             for oferta in ofertas if usar_nlp else []:
                 oferta["puesto_buscado"] = puesto
-                payload = procesar_oferta_con_nlp(oferta, portal, lugar, cleaner, extractor)
+                if "fila_previa" in oferta:
+                    payload = reutilizar_oferta(oferta, puesto, lugar)
+                    reutilizadas += 1
+                else:
+                    payload = procesar_oferta_con_nlp(oferta, portal, lugar, cleaner, extractor)
                 if payload:
                     payloads.append(payload)
     except Exception as e:
@@ -184,7 +205,7 @@ async def procesar_portal(scraper, busquedas, limite, usar_nlp, cleaner, extract
 
     async with candado:
         stats = await asyncio.to_thread(storage.guardar_ofertas, payloads)
-    logger.info(f"🏁 {portal}: {len(payloads)} ofertas ({stats['guardadas']} nuevas) en {time.time() - inicio:.0f}s")
+    logger.info(f"🏁 {portal}: {len(payloads)} ofertas ({stats['guardadas']} guardadas, {reutilizadas} ya conocidas) en {time.time() - inicio:.0f}s")
     return {"payloads": payloads, "guardadas": stats["guardadas"], "errores": stats["errores"]}
 
 
